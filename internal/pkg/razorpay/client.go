@@ -112,9 +112,9 @@ type PaymentItem struct {
 	OrderID   string            `json:"order_id"`
 	Email     string            `json:"email"`
 	Contact   string            `json:"contact"`
-	Method    string            `json:"method"`
-	CreatedAt int64             `json:"created_at"`
-	Notes     map[string]string `json:"notes,omitempty"`
+	Method    string          `json:"method"`
+	CreatedAt int64           `json:"created_at"`
+	Notes     json.RawMessage `json:"notes,omitempty"`
 }
 
 type PaymentsListResponse struct {
