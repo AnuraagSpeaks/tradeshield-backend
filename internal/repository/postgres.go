@@ -524,6 +524,38 @@ func (p *PostgresStore) LoadAllIntoStore(s *Store) error {
 		}
 	}
 
-	log.Printf("📊 Restored from PostgreSQL: %d users, %d proposals, %d contracts, %d buyers, %d suppliers, %d settlements", len(s.Users), len(s.Proposals), len(s.Contracts), len(s.Buyers), len(s.Suppliers), len(s.Settlements))
+	// 7. Load Disputes
+	dRows, err := p.db.Query("SELECT id, proposal_id, contract_id, milestone_id, initiator_org_id, respondent_org_id, reason, claim_amount, status, resolution_verdict, buyer_refund_share, seller_release_share, created_at, resolved_at FROM disputes")
+	if err == nil {
+		defer dRows.Close()
+		for dRows.Next() {
+			var d domain.Dispute
+			if err := dRows.Scan(&d.ID, &d.ProposalID, &d.ContractID, &d.MilestoneID, &d.InitiatorOrgID, &d.RespondentOrgID, &d.Reason, &d.ClaimAmount, &d.Status, &d.ResolutionVerdict, &d.BuyerRefundShare, &d.SellerReleaseShare, &d.CreatedAt, &d.ResolvedAt); err == nil {
+				s.Disputes[d.ID] = d
+			}
+		}
+	}
+
+	// 8. Load Journal Entries
+	jRows, err := p.db.Query("SELECT id, contract_id, milestone_id, reference, description, postings, created_at FROM journal_entries ORDER BY created_at ASC")
+	if err == nil {
+		defer jRows.Close()
+		loadedJournals := make([]domain.JournalEntry, 0)
+		for jRows.Next() {
+			var j domain.JournalEntry
+			var postingsJSON string
+			if err := jRows.Scan(&j.ID, &j.ContractID, &j.MilestoneID, &j.Reference, &j.Description, &postingsJSON, &j.CreatedAt); err == nil {
+				if postingsJSON != "" {
+					_ = json.Unmarshal([]byte(postingsJSON), &j.Postings)
+				}
+				loadedJournals = append(loadedJournals, j)
+			}
+		}
+		if len(loadedJournals) > 0 {
+			s.Journals = loadedJournals
+		}
+	}
+
+	log.Printf("📊 Restored from PostgreSQL: %d users, %d proposals, %d contracts, %d buyers, %d suppliers, %d settlements, %d disputes, %d journals", len(s.Users), len(s.Proposals), len(s.Contracts), len(s.Buyers), len(s.Suppliers), len(s.Settlements), len(s.Disputes), len(s.Journals))
 	return nil
 }

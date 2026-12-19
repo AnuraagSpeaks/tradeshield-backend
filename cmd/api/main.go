@@ -27,6 +27,7 @@ func main() {
 	pg := repository.InitPostgres()
 	if pg != nil {
 		pg.LoadAllIntoStore(repository.DB)
+		repository.DB.SyncUsersToDirectoryRecords()
 		log.Println("📥 Syncing all accounts, proposals, contracts, buyers, suppliers, and settlements into PostgreSQL...")
 		for _, u := range repository.DB.Users {
 			_ = pg.SaveUser(u)

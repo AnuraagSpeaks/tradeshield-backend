@@ -172,6 +172,49 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	if repository.PG != nil {
 		repository.PG.SaveUser(req)
 	}
+
+	// Keep Admin Buyer/Supplier records in sync with real registrations
+	if req.Role == domain.RoleSupplier {
+		supID := "SUP-" + strings.ToUpper(strings.TrimPrefix(req.ID, "user_"))
+		sp := domain.SupplierRecord{
+			SupplierID:         supID,
+			CompanyName:        req.BusinessName,
+			ContactPerson:      req.FullName,
+			Mobile:             req.Mobile,
+			Email:              req.Email,
+			GSTIN:              req.GST,
+			PAN:                req.PAN,
+			KYCDocuments:       []domain.KYCDocument{},
+			VerificationStatus: "Pending",
+			SupplierPlan:       "Free / Unpaid",
+			AccountStatus:      "Active",
+			CreatedAt:          req.CreatedAt,
+		}
+		h.store.Suppliers[supID] = sp
+		if repository.PG != nil {
+			_ = repository.PG.SaveSupplier(sp)
+		}
+	} else if req.Role == domain.RoleBuyer {
+		buyID := "BYR-" + strings.ToUpper(strings.TrimPrefix(req.ID, "user_"))
+		b := domain.BuyerRecord{
+			BuyerID:       buyID,
+			Name:          req.FullName,
+			CompanyName:   req.BusinessName,
+			Mobile:        req.Mobile,
+			Email:         req.Email,
+			GSTIN:         req.GST,
+			PAN:           req.PAN,
+			KYCStatus:     "Pending",
+			RefundHistory: []domain.RefundRecord{},
+			AccountStatus: "Active",
+			CreatedAt:     req.CreatedAt,
+		}
+		h.store.Buyers[buyID] = b
+		if repository.PG != nil {
+			_ = repository.PG.SaveBuyer(b)
+		}
+	}
+
 	t, _ := token.GenerateToken(req.ID, req.Email, req.Role, req.OrganizationID)
 
 	response.JSON(w, http.StatusCreated, map[string]interface{}{
@@ -1978,8 +2021,9 @@ func (h *Handler) GetAdminStats(w http.ResponseWriter, r *http.Request) {
 	h.store.RLock()
 	defer h.store.RUnlock()
 
-	now := time.Now()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	now := time.Now().In(ist)
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, ist)
 	weekStart := todayStart.AddDate(0, 0, -7)
 	monthStart := todayStart.AddDate(0, 0, -30)
 
@@ -1996,13 +2040,13 @@ func (h *Handler) GetAdminStats(w http.ResponseWriter, r *http.Request) {
 		if b.AccountStatus == "Active" {
 			activeUsersCount++
 		}
-		if b.CreatedAt.After(todayStart) {
+		if !b.CreatedAt.Before(todayStart) {
 			regToday++
 		}
-		if b.CreatedAt.After(weekStart) {
+		if !b.CreatedAt.Before(weekStart) {
 			regWeek++
 		}
-		if b.CreatedAt.After(monthStart) {
+		if !b.CreatedAt.Before(monthStart) {
 			regMonth++
 		}
 		switch b.KYCStatus {
@@ -2024,13 +2068,13 @@ func (h *Handler) GetAdminStats(w http.ResponseWriter, r *http.Request) {
 		if sp.AccountStatus == "Active" {
 			activeUsersCount++
 		}
-		if sp.CreatedAt.After(todayStart) {
+		if !sp.CreatedAt.Before(todayStart) {
 			regToday++
 		}
-		if sp.CreatedAt.After(weekStart) {
+		if !sp.CreatedAt.Before(weekStart) {
 			regWeek++
 		}
-		if sp.CreatedAt.After(monthStart) {
+		if !sp.CreatedAt.Before(monthStart) {
 			regMonth++
 		}
 		switch sp.VerificationStatus {
@@ -2044,17 +2088,19 @@ func (h *Handler) GetAdminStats(w http.ResponseWriter, r *http.Request) {
 		switch sp.SupplierPlan {
 		case "Growth Plan", "Growth":
 			membershipTotal += 599.00
+		case "Business Plan", "Business":
+			membershipTotal += 1499.00
 		case "Enterprise Plan", "Enterprise":
 			membershipTotal += 2499.00
-		default:
-			membershipTotal += 1499.00
 		}
 	}
 
-	// 3. Calculate strictly from Proposals & Contracts (no double counting)
+	// 3. Calculate strictly from Proposals & Contracts (consistent totals)
 	totalProposals = len(h.store.Proposals)
 	for _, p := range h.store.Proposals {
-		if !p.BuyerApproved || p.Status != "APPROVED" {
+		if p.BuyerApproved || strings.EqualFold(p.Status, "APPROVED") || strings.EqualFold(p.Status, "COMPLETED") {
+			approvedProposals++
+		} else {
 			pendingProposals++
 		}
 		if p.PaymentStatus == "Dispute Raised" {
@@ -2063,10 +2109,20 @@ func (h *Handler) GetAdminStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, c := range h.store.Contracts {
-		approvedProposals++
 		platformFeeTotal += c.PlatformFeeAmount
-		if c.CreatedAt.After(todayStart) {
+		if !c.CreatedAt.Before(todayStart) {
 			todayCollection += c.TotalAmount
+		}
+	}
+
+	// Include verified Razorpay membership payments recorded today
+	for _, j := range h.store.Journals {
+		if j.Reference == "MEMBERSHIP_PAYMENT" && !j.CreatedAt.Before(todayStart) {
+			for _, posting := range j.Postings {
+				if posting.CreditAmount > 0 {
+					todayCollection += posting.CreditAmount
+				}
+			}
 		}
 	}
 
@@ -2143,12 +2199,12 @@ func (h *Handler) GetAdminFinance(w http.ResponseWriter, r *http.Request) {
 		case "Growth Plan", "Growth":
 			growthRev += 599.00
 			growthCount++
+		case "Business Plan", "Business":
+			bizRev += 1499.00
+			bizCount++
 		case "Enterprise Plan", "Enterprise":
 			entRev += 2499.00
 			entCount++
-		default:
-			bizRev += 1499.00
-			bizCount++
 		}
 	}
 	membershipRev := growthRev + bizRev + entRev
@@ -2177,17 +2233,27 @@ func (h *Handler) GetAdminFinance(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	now := time.Now()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	now := time.Now().In(ist)
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, ist)
 	var todayCollection float64
 	for _, p := range h.store.Proposals {
-		if p.CreatedAt.After(todayStart) && (p.PaymentStatus == "Payment Held in Escrow" || p.PaymentStatus == "Confirmed") {
+		if !p.CreatedAt.Before(todayStart) && (p.PaymentStatus == "Payment Held in Escrow" || p.PaymentStatus == "Confirmed") {
 			todayCollection += p.Amount
 		}
 	}
 	for _, c := range h.store.Contracts {
-		if c.CreatedAt.After(todayStart) {
+		if !c.CreatedAt.Before(todayStart) {
 			todayCollection += c.TotalAmount
+		}
+	}
+	for _, j := range h.store.Journals {
+		if j.Reference == "MEMBERSHIP_PAYMENT" && !j.CreatedAt.Before(todayStart) {
+			for _, posting := range j.Postings {
+				if posting.CreditAmount > 0 {
+					todayCollection += posting.CreditAmount
+				}
+			}
 		}
 	}
 

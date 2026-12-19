@@ -26,32 +26,34 @@ type Store struct {
 	Journals     []domain.JournalEntry
 	Disputes     map[string]domain.Dispute
 	OTPs         map[string]domain.EmailOTP
-	Buyers       map[string]domain.BuyerRecord
-	Suppliers    map[string]domain.SupplierRecord
-	Settlements  map[string]domain.SettlementItem
+	Buyers        map[string]domain.BuyerRecord
+	Suppliers     map[string]domain.SupplierRecord
+	Settlements   map[string]domain.SettlementItem
+	PendingOrders map[string]int
 }
 
 var DB = NewStore()
 
 func NewStore() *Store {
 	return &Store{
-		Users:        make(map[string]domain.User),
-		Orgs:         make(map[string]domain.Organization),
-		BankAccounts: make(map[string]domain.BankAccount),
-		Contracts:    make(map[string]domain.Contract),
-		Milestones:   make(map[string]domain.Milestone),
-		Proposals:    make(map[string]domain.Proposal),
-		Approvals:    make(map[string]domain.ProposalApproval),
-		Connections:  make(map[string]domain.Connection),
-		ConnRequests: make(map[string]domain.ConnectionRequest),
-		Tickets:      make(map[string]domain.SupportTicket),
-		LedgerAccts:  make(map[string]domain.LedgerAccount),
-		Journals:     make([]domain.JournalEntry, 0),
-		Disputes:     make(map[string]domain.Dispute),
-		OTPs:         make(map[string]domain.EmailOTP),
-		Buyers:       make(map[string]domain.BuyerRecord),
-		Suppliers:    make(map[string]domain.SupplierRecord),
-		Settlements:  make(map[string]domain.SettlementItem),
+		Users:         make(map[string]domain.User),
+		Orgs:          make(map[string]domain.Organization),
+		BankAccounts:  make(map[string]domain.BankAccount),
+		Contracts:     make(map[string]domain.Contract),
+		Milestones:    make(map[string]domain.Milestone),
+		Proposals:     make(map[string]domain.Proposal),
+		Approvals:     make(map[string]domain.ProposalApproval),
+		Connections:   make(map[string]domain.Connection),
+		ConnRequests:  make(map[string]domain.ConnectionRequest),
+		Tickets:       make(map[string]domain.SupportTicket),
+		LedgerAccts:   make(map[string]domain.LedgerAccount),
+		Journals:      make([]domain.JournalEntry, 0),
+		Disputes:      make(map[string]domain.Dispute),
+		OTPs:          make(map[string]domain.EmailOTP),
+		Buyers:        make(map[string]domain.BuyerRecord),
+		Suppliers:     make(map[string]domain.SupplierRecord),
+		Settlements:   make(map[string]domain.SettlementItem),
+		PendingOrders: make(map[string]int),
 	}
 }
 
@@ -954,6 +956,100 @@ func (s *Store) RecordDoubleEntry(contractID, milestoneID, ref, desc string, deb
 	}
 
 	return nil
+}
+
+// SyncUsersToDirectoryRecords ensures every non-admin account in Users
+// has a corresponding BuyerRecord or SupplierRecord so Admin dashboards
+// and registration metrics always reflect real signups.
+func (s *Store) SyncUsersToDirectoryRecords() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existingBuyers := make(map[string]bool)
+	for _, b := range s.Buyers {
+		email := strings.ToLower(strings.TrimSpace(b.Email))
+		if email != "" {
+			existingBuyers[email] = true
+		}
+	}
+
+	existingSuppliers := make(map[string]bool)
+	for _, sp := range s.Suppliers {
+		email := strings.ToLower(strings.TrimSpace(sp.Email))
+		if email != "" {
+			existingSuppliers[email] = true
+		}
+	}
+
+	for _, u := range s.Users {
+		email := strings.ToLower(strings.TrimSpace(u.Email))
+		if email == "" || u.Role == domain.RoleAdmin {
+			continue
+		}
+
+		contactName := u.ContactPerson
+		if contactName == "" {
+			contactName = u.FullName
+		}
+		if contactName == "" {
+			contactName = u.BusinessName
+		}
+
+		createdAt := u.CreatedAt
+		if createdAt.IsZero() {
+			createdAt = time.Now()
+		}
+
+		switch u.Role {
+		case domain.RoleSupplier:
+			if existingSuppliers[email] {
+				continue
+			}
+			supID := "SUP-" + strings.ToUpper(strings.TrimPrefix(u.ID, "user_"))
+			sp := domain.SupplierRecord{
+				SupplierID:         supID,
+				CompanyName:        u.BusinessName,
+				ContactPerson:      contactName,
+				Mobile:             u.Mobile,
+				Email:              email,
+				GSTIN:              u.GST,
+				PAN:                u.PAN,
+				KYCDocuments:       []domain.KYCDocument{},
+				VerificationStatus: "Pending",
+				SupplierPlan:       "Free / Unpaid",
+				AccountStatus:      "Active",
+				CreatedAt:          createdAt,
+			}
+			s.Suppliers[supID] = sp
+			existingSuppliers[email] = true
+			if PG != nil {
+				_ = PG.SaveSupplier(sp)
+			}
+		case domain.RoleBuyer:
+			if existingBuyers[email] {
+				continue
+			}
+			buyID := "BYR-" + strings.ToUpper(strings.TrimPrefix(u.ID, "user_"))
+			b := domain.BuyerRecord{
+				BuyerID:       buyID,
+				Name:          contactName,
+				CompanyName:   u.BusinessName,
+				Mobile:        u.Mobile,
+				Email:         email,
+				GSTIN:         u.GST,
+				PAN:           u.PAN,
+				KYCStatus:     "Pending",
+				RefundHistory: []domain.RefundRecord{},
+				AccountStatus: "Active",
+				CreatedAt:     createdAt,
+			}
+			s.Buyers[buyID] = b
+			existingBuyers[email] = true
+			if PG != nil {
+				_ = PG.SaveBuyer(b)
+			}
+		}
+	}
 }
 
 func (s *Store) Lock()    { s.mu.Lock() }

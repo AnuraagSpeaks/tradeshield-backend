@@ -5,9 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
+	"time"
 
+	"github.com/google/uuid"
+	"tradeshield-backend/internal/domain"
 	"tradeshield-backend/internal/pkg/razorpay"
 	"tradeshield-backend/internal/pkg/response"
+	"tradeshield-backend/internal/repository"
 )
 
 type CreateOrderReq struct {
@@ -61,6 +66,10 @@ func (h *Handler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.store.Lock()
+	h.store.PendingOrders[orderResp.ID] = orderResp.Amount
+	h.store.Unlock()
+
 	keyID := os.Getenv("RAZORPAY_KEY_ID")
 	if keyID == "" {
 		keyID = "rzp_test_Tsa2ayJfSJsAw3"
@@ -76,9 +85,18 @@ func (h *Handler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 type VerifyPaymentReq struct {
-	OrderID   string `json:"order_id"`
-	PaymentID string `json:"payment_id"`
-	Signature string `json:"signature"`
+	OrderID       string `json:"order_id"`
+	PaymentID     string `json:"payment_id"`
+	Signature     string `json:"signature"`
+	PlanID        string `json:"plan_id,omitempty"`
+	PlanName      string `json:"plan_name,omitempty"`
+	BillingCycle  string `json:"billing_cycle,omitempty"`
+	Email         string `json:"email,omitempty"`
+	BusinessName  string `json:"business_name,omitempty"`
+	ContactPerson string `json:"contact_person,omitempty"`
+	Mobile        string `json:"mobile,omitempty"`
+	GSTIN         string `json:"gstin,omitempty"`
+	Role          string `json:"role,omitempty"`
 }
 
 type VerifyPaymentRes struct {
@@ -86,6 +104,30 @@ type VerifyPaymentRes struct {
 	PaymentID string `json:"payment_id,omitempty"`
 	OrderID   string `json:"order_id,omitempty"`
 	Message   string `json:"message"`
+}
+
+func resolvePlanLabelAndAmount(planID, planName, billingCycle string) (string, float64) {
+	id := strings.ToLower(strings.TrimSpace(planID))
+	name := strings.ToLower(strings.TrimSpace(planName))
+	var label string
+	var monthly float64
+	switch {
+	case id == "growth" || strings.Contains(name, "growth"):
+		label = "Growth Plan"
+		monthly = 599
+	case id == "business" || strings.Contains(name, "business"):
+		label = "Business Plan"
+		monthly = 1499
+	case id == "enterprise" || strings.Contains(name, "enterprise"):
+		label = "Enterprise Plan"
+		monthly = 2499
+	default:
+		return planName, 0
+	}
+	if strings.EqualFold(billingCycle, "annual") {
+		return label, monthly * 10 * 1.18
+	}
+	return label, monthly * 1.18
 }
 
 // VerifyPayment handles POST /api/v1/verify-payment and /api/verify-payment
@@ -113,6 +155,88 @@ func (h *Handler) VerifyPayment(w http.ResponseWriter, r *http.Request) {
 			Message: "Razorpay signature verification failed. Tampered or invalid signature.",
 		}, "Verification failed")
 		return
+	}
+
+	planLabel, fallbackINR := resolvePlanLabelAndAmount(req.PlanID, req.PlanName, req.BillingCycle)
+	var amountINR float64
+	alreadyRecorded := false
+
+	h.store.Lock()
+	// Prevent duplicate ledger entries if verify-payment is retried for same order/payment
+	for _, j := range h.store.Journals {
+		if j.Reference == "MEMBERSHIP_PAYMENT" && (strings.Contains(j.Description, req.PaymentID) || strings.Contains(j.Description, req.OrderID)) {
+			alreadyRecorded = true
+			break
+		}
+	}
+
+	if paise, ok := h.store.PendingOrders[req.OrderID]; ok && paise > 0 {
+		amountINR = float64(paise) / 100.0
+		delete(h.store.PendingOrders, req.OrderID)
+	} else if fallbackINR > 0 {
+		amountINR = float64(int(fallbackINR + 0.5))
+	}
+
+	if !alreadyRecorded {
+		cleanEmail := strings.ToLower(strings.TrimSpace(req.Email))
+		expiry := time.Now().AddDate(0, 1, 0)
+		if strings.EqualFold(req.BillingCycle, "annual") {
+			expiry = time.Now().AddDate(1, 0, 0)
+		}
+
+		// Update or create SupplierRecord when a supplier purchases a membership plan
+		if cleanEmail != "" && !strings.EqualFold(req.Role, "buyer") && planLabel != "" {
+			found := false
+			for id, sp := range h.store.Suppliers {
+				if strings.ToLower(strings.TrimSpace(sp.Email)) == cleanEmail {
+					sp.SupplierPlan = planLabel
+					sp.PlanExpiry = expiry
+					sp.AccountStatus = "Active"
+					h.store.Suppliers[id] = sp
+					if repository.PG != nil {
+						_ = repository.PG.SaveSupplier(sp)
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				supID := "SUP-" + strings.ToUpper(uuid.New().String()[:8])
+				company := strings.TrimSpace(req.BusinessName)
+				if company == "" {
+					company = cleanEmail
+				}
+				contact := strings.TrimSpace(req.ContactPerson)
+				if contact == "" {
+					contact = company
+				}
+				sp := domain.SupplierRecord{
+					SupplierID:         supID,
+					CompanyName:        company,
+					ContactPerson:      contact,
+					Mobile:             strings.TrimSpace(req.Mobile),
+					Email:              cleanEmail,
+					GSTIN:              strings.ToUpper(strings.TrimSpace(req.GSTIN)),
+					KYCDocuments:       []domain.KYCDocument{},
+					VerificationStatus: "Pending",
+					SupplierPlan:       planLabel,
+					PlanExpiry:         expiry,
+					AccountStatus:      "Active",
+					CreatedAt:          time.Now(),
+				}
+				h.store.Suppliers[supID] = sp
+				if repository.PG != nil {
+					_ = repository.PG.SaveSupplier(sp)
+				}
+			}
+		}
+	}
+	h.store.Unlock()
+
+	if !alreadyRecorded && amountINR > 0 {
+		desc := fmt.Sprintf("Verified Razorpay membership payment (%s) | Plan: %s | Order: %s | Payment: %s | Email: %s",
+			strings.ToUpper(req.BillingCycle), planLabel, req.OrderID, req.PaymentID, strings.ToLower(strings.TrimSpace(req.Email)))
+		_ = h.store.RecordDoubleEntry("", "", "MEMBERSHIP_PAYMENT", desc, "BANK_RAZORPAY_INFLOW", "PLATFORM_REVENUE", amountINR)
 	}
 
 	response.JSON(w, http.StatusOK, VerifyPaymentRes{
