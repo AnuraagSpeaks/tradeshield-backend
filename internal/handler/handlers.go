@@ -2393,3 +2393,21 @@ func (h *Handler) ProcessAdminSettlement(w http.ResponseWriter, r *http.Request)
 	response.JSON(w, http.StatusOK, st, fmt.Sprintf("Settlement %s successfully disbursed and recorded in database (UTR: %s)", settlementId, utr))
 }
 
+type PurgeDummyReq struct {
+	Confirm string `json:"confirm"`
+}
+
+// PurgeAdminDummyData handles POST /api/v1/admin/purge-dummy-data
+// Permanently deletes seeded/test records while preserving admin logins and real Razorpay payments.
+func (h *Handler) PurgeAdminDummyData(w http.ResponseWriter, r *http.Request) {
+	var req PurgeDummyReq
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.Confirm != "PURGE_DUMMY_DATA" {
+		response.Error(w, http.StatusBadRequest, "Missing confirmation token. Pass {\"confirm\":\"PURGE_DUMMY_DATA\"}.")
+		return
+	}
+
+	deleted := repository.PG.PurgeDummyData(h.store)
+	response.JSON(w, http.StatusOK, deleted, "Dummy data removed. Only admin accounts and real payment records remain.")
+}
+

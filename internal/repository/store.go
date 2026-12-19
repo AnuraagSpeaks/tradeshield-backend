@@ -966,6 +966,85 @@ func (s *Store) RecordDoubleEntryAt(contractID, milestoneID, ref, desc string, d
 	return nil
 }
 
+// SeedProductionAdmins ensures authorized admin login accounts exist without
+// seeding any dummy buyers, suppliers, proposals, contracts, refunds, or settlements.
+func (s *Store) SeedProductionAdmins() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	hasAdmin := false
+	hasCourt := false
+	for _, u := range s.Users {
+		email := strings.ToLower(strings.TrimSpace(u.Email))
+		if email == "admin@payshieldx.in" {
+			hasAdmin = true
+		}
+		if email == "court@payshieldx.in" {
+			hasCourt = true
+		}
+	}
+
+	if !hasAdmin || !hasCourt {
+		hAdmin, _ := crypto.HashPassword("Admin@Shield2026")
+		now := time.Now()
+		if !hasAdmin {
+			s.Users["user_admin"] = domain.User{
+				ID:           "user_admin",
+				Email:        "admin@payshieldx.in",
+				PasswordHash: hAdmin,
+				Password:     hAdmin,
+				FullName:     "System Admin",
+				BusinessName: "PayShield Admin",
+				GST:          "07AAACT0001A1Z9",
+				Mobile:       "9811000001",
+				City:         "New Delhi",
+				Role:         domain.RoleAdmin,
+				Verified:     true,
+				IsVerified:   true,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			}
+		}
+		if !hasCourt {
+			s.Users["user_admin_court"] = domain.User{
+				ID:           "user_admin_court",
+				Email:        "court@payshieldx.in",
+				PasswordHash: hAdmin,
+				Password:     hAdmin,
+				FullName:     "System Administrator",
+				BusinessName: "PayShield Admin",
+				GST:          "07AAACT0001A1Z9",
+				PAN:          "AAACT0001A",
+				Mobile:       "9811000001",
+				City:         "New Delhi",
+				Role:         domain.RoleAdmin,
+				Verified:     true,
+				IsVerified:   true,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			}
+		}
+	}
+}
+
+// RebuildLedgerAccountsFromJournals recalculates chart of accounts strictly from real journal entries.
+func (s *Store) RebuildLedgerAccountsFromJournals() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.LedgerAccts = make(map[string]domain.LedgerAccount)
+	for _, j := range s.Journals {
+		for _, p := range j.Postings {
+			if p.DebitAmount > 0 {
+				s.updateLedgerAccountBalance(p.AccountName, true, p.DebitAmount)
+			}
+			if p.CreditAmount > 0 {
+				s.updateLedgerAccountBalance(p.AccountName, false, p.CreditAmount)
+			}
+		}
+	}
+}
+
 // SyncUsersToDirectoryRecords ensures every non-admin account in Users
 // has a corresponding BuyerRecord or SupplierRecord so Admin dashboards
 // and registration metrics always reflect real signups.
@@ -991,7 +1070,7 @@ func (s *Store) SyncUsersToDirectoryRecords() {
 
 	for _, u := range s.Users {
 		email := strings.ToLower(strings.TrimSpace(u.Email))
-		if email == "" || u.Role == domain.RoleAdmin {
+		if email == "" || u.Role == domain.RoleAdmin || email == "admin@payshieldx.in" || email == "court@payshieldx.in" {
 			continue
 		}
 

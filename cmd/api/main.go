@@ -20,15 +20,20 @@ import (
 func main() {
 	mailer.InitMailer()
 	
-	// 1. Seed demo accounts (Apex Buyer, Bharat Supplier, PayShield Court Admin, etc.)
-	repository.DB.SeedData()
+	// 1. Seed demo data ONLY when explicitly opted in via SEED_DEMO_DATA=true
+	if os.Getenv("SEED_DEMO_DATA") == "true" {
+		log.Println("🌱 SEED_DEMO_DATA=true — seeding demo accounts and sample trade records...")
+		repository.DB.SeedData()
+	}
 
-	// 2. Load and overlay any existing users and proposals from PostgreSQL
+	// 2. Load real records from PostgreSQL
 	pg := repository.InitPostgres()
 	if pg != nil {
 		pg.LoadAllIntoStore(repository.DB)
+		repository.DB.RebuildLedgerAccountsFromJournals()
+		repository.DB.SeedProductionAdmins()
 		repository.DB.SyncUsersToDirectoryRecords()
-		log.Println("📥 Syncing all accounts, proposals, contracts, buyers, suppliers, and settlements into PostgreSQL...")
+		log.Println("📥 Syncing real accounts, proposals, contracts, buyers, suppliers, and settlements with PostgreSQL...")
 		for _, u := range repository.DB.Users {
 			_ = pg.SaveUser(u)
 		}
@@ -47,6 +52,8 @@ func main() {
 		for _, st := range repository.DB.Settlements {
 			_ = pg.SaveSettlement(st)
 		}
+	} else {
+		repository.DB.SeedProductionAdmins()
 	}
 
 	// 3. Reconcile captured Razorpay payments in background so plans & Today's Collection stay accurate
@@ -170,6 +177,7 @@ func main() {
 				admin.Post("/admin/kyc/{userId}/verify", h.VerifyAdminKYC)
 				admin.Post("/admin/settlements/{id}/payout", h.ProcessAdminSettlement)
 				admin.Post("/admin/sync-payments", h.SyncAdminPayments)
+				admin.Post("/admin/purge-dummy-data", h.PurgeAdminDummyData)
 
 				admin.Get("/ledger/accounts", h.ListLedgerAccounts)
 				admin.Get("/ledger/journals", h.ListLedgerJournals)

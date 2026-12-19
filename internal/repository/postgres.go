@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -558,4 +559,143 @@ func (p *PostgresStore) LoadAllIntoStore(s *Store) error {
 
 	log.Printf("📊 Restored from PostgreSQL: %d users, %d proposals, %d contracts, %d buyers, %d suppliers, %d settlements, %d disputes, %d journals", len(s.Users), len(s.Proposals), len(s.Contracts), len(s.Buyers), len(s.Suppliers), len(s.Settlements), len(s.Disputes), len(s.Journals))
 	return nil
+}
+
+// PurgeDummyData removes all dummy/test buyers, suppliers, contracts, proposals,
+// disputes, settlements, and non-membership journals from both PostgreSQL and memory,
+// while preserving authorized admin accounts and real paying customers & payments.
+func (p *PostgresStore) PurgeDummyData(s *Store) map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	adminEmails := map[string]bool{
+		"admin@payshieldx.in": true,
+		"court@payshieldx.in": true,
+	}
+	protectedCustomerEmails := map[string]bool{
+		"sujit.kumar11@indiamart.com": true,
+	}
+
+	// Retain only real MEMBERSHIP_PAYMENT journals and protect their customer emails
+	keptJournals := make([]domain.JournalEntry, 0)
+	for _, j := range s.Journals {
+		if j.Reference == "MEMBERSHIP_PAYMENT" {
+			keptJournals = append(keptJournals, j)
+			// Extract email after "Email: " if present
+			if idx := strings.Index(strings.ToLower(j.Description), "email:"); idx != -1 {
+				em := strings.ToLower(strings.TrimSpace(j.Description[idx+len("email:"):]))
+				if em != "" {
+					protectedCustomerEmails[em] = true
+				}
+			}
+		}
+	}
+
+	deleted := map[string]int{
+		"buyers":      len(s.Buyers),
+		"contracts":   len(s.Contracts),
+		"proposals":   len(s.Proposals),
+		"disputes":    len(s.Disputes),
+		"settlements": len(s.Settlements),
+		"journals":    len(s.Journals) - len(keptJournals),
+	}
+
+	// Clear in-memory dummy collections
+	s.Buyers = make(map[string]domain.BuyerRecord)
+	s.Contracts = make(map[string]domain.Contract)
+	s.Milestones = make(map[string]domain.Milestone)
+	s.Proposals = make(map[string]domain.Proposal)
+	s.Approvals = make(map[string]domain.ProposalApproval)
+	s.Disputes = make(map[string]domain.Dispute)
+	s.Settlements = make(map[string]domain.SettlementItem)
+	s.Journals = keptJournals
+
+	// Filter suppliers: keep only real paying customers
+	supDeleted := 0
+	for id, sp := range s.Suppliers {
+		em := strings.ToLower(strings.TrimSpace(sp.Email))
+		if protectedCustomerEmails[em] && !adminEmails[em] {
+			continue
+		}
+		delete(s.Suppliers, id)
+		supDeleted++
+	}
+	deleted["suppliers"] = supDeleted
+
+	// Filter users: keep only admin accounts and real paying customers
+	userDeleted := 0
+	for id, u := range s.Users {
+		em := strings.ToLower(strings.TrimSpace(u.Email))
+		if u.Role == domain.RoleAdmin || adminEmails[em] || protectedCustomerEmails[em] {
+			continue
+		}
+		delete(s.Users, id)
+		userDeleted++
+	}
+	deleted["users"] = userDeleted
+
+	// Sync deletions to PostgreSQL if connected
+	if p != nil && p.db != nil {
+		_, _ = p.db.Exec("DELETE FROM buyers")
+		_, _ = p.db.Exec("DELETE FROM contracts")
+		_, _ = p.db.Exec("DELETE FROM proposals")
+		_, _ = p.db.Exec("DELETE FROM disputes")
+		_, _ = p.db.Exec("DELETE FROM settlements")
+		_, _ = p.db.Exec("DELETE FROM journal_entries WHERE reference != 'MEMBERSHIP_PAYMENT'")
+
+		// Build keep lists cleanly using parameterized deletion via kept IDs
+		for id := range s.Suppliers {
+			_ = id
+		}
+		if rows, err := p.db.Query("SELECT supplier_id FROM suppliers"); err == nil {
+			var toDelete []string
+			for rows.Next() {
+				var sid string
+				if err := rows.Scan(&sid); err == nil {
+					if _, keep := s.Suppliers[sid]; !keep {
+						toDelete = append(toDelete, sid)
+					}
+				}
+			}
+			rows.Close()
+			for _, sid := range toDelete {
+				_, _ = p.db.Exec("DELETE FROM suppliers WHERE supplier_id = $1", sid)
+			}
+		}
+
+		if rows, err := p.db.Query("SELECT id FROM users"); err == nil {
+			var toDelete []string
+			for rows.Next() {
+				var uid string
+				if err := rows.Scan(&uid); err == nil {
+					if _, keep := s.Users[uid]; !keep {
+						toDelete = append(toDelete, uid)
+					}
+				}
+			}
+			rows.Close()
+			for _, uid := range toDelete {
+				_, _ = p.db.Exec("DELETE FROM users WHERE id = $1", uid)
+			}
+		}
+	}
+
+	// Rebuild chart of accounts strictly from remaining real journals
+	s.LedgerAccts = make(map[string]domain.LedgerAccount)
+	for _, j := range s.Journals {
+		for _, pst := range j.Postings {
+			if pst.DebitAmount > 0 {
+				s.updateLedgerAccountBalance(pst.AccountName, true, pst.DebitAmount)
+			}
+			if pst.CreditAmount > 0 {
+				s.updateLedgerAccountBalance(pst.AccountName, false, pst.CreditAmount)
+			}
+		}
+	}
+
+	deleted["remaining_users"] = len(s.Users)
+	deleted["remaining_suppliers"] = len(s.Suppliers)
+	deleted["remaining_journals"] = len(s.Journals)
+	log.Printf("🧹 Dummy data purged: %+v", deleted)
+	return deleted
 }
