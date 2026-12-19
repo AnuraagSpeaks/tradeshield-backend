@@ -404,13 +404,19 @@ func (h *Handler) ListDirectory(w http.ResponseWriter, r *http.Request) {
 		}
 		if searchQuery != "" {
 			nameMatch := strings.Contains(strings.ToLower(u.BusinessName), searchQuery)
+			personMatch := strings.Contains(strings.ToLower(u.FullName), searchQuery) || strings.Contains(strings.ToLower(u.ContactPerson), searchQuery)
+			emailMatch := strings.Contains(strings.ToLower(u.Email), searchQuery)
 			gstMatch := strings.Contains(strings.ToLower(u.GST), searchQuery)
 			cityMatch := strings.Contains(strings.ToLower(u.City), searchQuery)
-			if !nameMatch && !gstMatch && !cityMatch {
+			if !nameMatch && !personMatch && !emailMatch && !gstMatch && !cityMatch {
 				continue
 			}
 		}
-		results = append(results, u)
+		// Return only basic public profile details (omit PAN and mobile number)
+		publicUser := u
+		publicUser.PAN = ""
+		publicUser.Mobile = ""
+		results = append(results, publicUser)
 	}
 
 	response.JSON(w, http.StatusOK, results, "Business directory results")
