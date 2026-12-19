@@ -481,3 +481,75 @@ func TestDocumentVaultPreviews(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistrationRequiresOTPAndPassword(t *testing.T) {
+	r := setupTestRouter()
+
+	// 1. Register with empty password must fail with 400
+	reqNoPass := httptest.NewRequest("POST", "/api/v1/auth/register", strings.NewReader(`{"email":"newbiz@example.com","business_name":"New Biz","role":"supplier"}`))
+	reqNoPass.Header.Set("Content-Type", "application/json")
+	wNoPass := httptest.NewRecorder()
+	r.ServeHTTP(wNoPass, reqNoPass)
+	if wNoPass.Code != http.StatusBadRequest {
+		t.Fatalf("Expected 400 for missing password on register, got %d (%s)", wNoPass.Code, wNoPass.Body.String())
+	}
+
+	// 2. Register with password but WITHOUT OTP verification must fail with 403
+	reqNoOTP := httptest.NewRequest("POST", "/api/v1/auth/register", strings.NewReader(`{"email":"newbiz@example.com","business_name":"New Biz","role":"supplier","password":"MyRealPassword123"}`))
+	reqNoOTP.Header.Set("Content-Type", "application/json")
+	wNoOTP := httptest.NewRecorder()
+	r.ServeHTTP(wNoOTP, reqNoOTP)
+	if wNoOTP.Code != http.StatusForbidden {
+		t.Fatalf("Expected 403 for unverified email on register, got %d (%s)", wNoOTP.Code, wNoOTP.Body.String())
+	}
+
+	// 3. SendOTP -> VerifyOTP -> Register with real password -> Login with real password succeeds
+	reqSend := httptest.NewRequest("POST", "/api/v1/auth/send-otp", strings.NewReader(`{"email":"newbiz@example.com","purpose":"register"}`))
+	reqSend.Header.Set("Content-Type", "application/json")
+	wSend := httptest.NewRecorder()
+	r.ServeHTTP(wSend, reqSend)
+	if wSend.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for send-otp, got %d (%s)", wSend.Code, wSend.Body.String())
+	}
+
+	repository.DB.RLock()
+	otpCode := repository.DB.OTPs["newbiz@example.com:register"].OTP
+	repository.DB.RUnlock()
+	if otpCode == "" {
+		t.Fatal("Expected OTP to be stored in repository")
+	}
+
+	reqVerify := httptest.NewRequest("POST", "/api/v1/auth/verify-otp", strings.NewReader(`{"email":"newbiz@example.com","otp":"`+otpCode+`","purpose":"register"}`))
+	reqVerify.Header.Set("Content-Type", "application/json")
+	wVerify := httptest.NewRecorder()
+	r.ServeHTTP(wVerify, reqVerify)
+	if wVerify.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for verify-otp, got %d (%s)", wVerify.Code, wVerify.Body.String())
+	}
+
+	reqReg := httptest.NewRequest("POST", "/api/v1/auth/register", strings.NewReader(`{"email":"newbiz@example.com","business_name":"New Biz","role":"supplier","password":"MyRealPassword123"}`))
+	reqReg.Header.Set("Content-Type", "application/json")
+	wReg := httptest.NewRecorder()
+	r.ServeHTTP(wReg, reqReg)
+	if wReg.Code != http.StatusCreated {
+		t.Fatalf("Expected 201 for verified register, got %d (%s)", wReg.Code, wReg.Body.String())
+	}
+
+	// 4. Login with fallback password must fail (401)
+	reqFallback := httptest.NewRequest("POST", "/api/v1/auth/login", strings.NewReader(`{"email":"newbiz@example.com","password":"Shield@Pass2026"}`))
+	reqFallback.Header.Set("Content-Type", "application/json")
+	wFallback := httptest.NewRecorder()
+	r.ServeHTTP(wFallback, reqFallback)
+	if wFallback.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 for legacy fallback password, got %d", wFallback.Code)
+	}
+
+	// 5. Login with real user-chosen password must succeed (200)
+	reqLogin := httptest.NewRequest("POST", "/api/v1/auth/login", strings.NewReader(`{"email":"newbiz@example.com","password":"MyRealPassword123"}`))
+	reqLogin.Header.Set("Content-Type", "application/json")
+	wLogin := httptest.NewRecorder()
+	r.ServeHTTP(wLogin, reqLogin)
+	if wLogin.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for real password login, got %d (%s)", wLogin.Code, wLogin.Body.String())
+	}
+}

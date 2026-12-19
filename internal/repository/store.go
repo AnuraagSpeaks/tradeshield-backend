@@ -26,34 +26,36 @@ type Store struct {
 	Journals     []domain.JournalEntry
 	Disputes     map[string]domain.Dispute
 	OTPs         map[string]domain.EmailOTP
-	Buyers        map[string]domain.BuyerRecord
-	Suppliers     map[string]domain.SupplierRecord
-	Settlements   map[string]domain.SettlementItem
-	PendingOrders map[string]int
+	Buyers         map[string]domain.BuyerRecord
+	Suppliers      map[string]domain.SupplierRecord
+	Settlements    map[string]domain.SettlementItem
+	PendingOrders  map[string]int
+	VerifiedEmails map[string]time.Time
 }
 
 var DB = NewStore()
 
 func NewStore() *Store {
 	return &Store{
-		Users:         make(map[string]domain.User),
-		Orgs:          make(map[string]domain.Organization),
-		BankAccounts:  make(map[string]domain.BankAccount),
-		Contracts:     make(map[string]domain.Contract),
-		Milestones:    make(map[string]domain.Milestone),
-		Proposals:     make(map[string]domain.Proposal),
-		Approvals:     make(map[string]domain.ProposalApproval),
-		Connections:   make(map[string]domain.Connection),
-		ConnRequests:  make(map[string]domain.ConnectionRequest),
-		Tickets:       make(map[string]domain.SupportTicket),
-		LedgerAccts:   make(map[string]domain.LedgerAccount),
-		Journals:      make([]domain.JournalEntry, 0),
-		Disputes:      make(map[string]domain.Dispute),
-		OTPs:          make(map[string]domain.EmailOTP),
-		Buyers:        make(map[string]domain.BuyerRecord),
-		Suppliers:     make(map[string]domain.SupplierRecord),
-		Settlements:   make(map[string]domain.SettlementItem),
-		PendingOrders: make(map[string]int),
+		Users:          make(map[string]domain.User),
+		Orgs:           make(map[string]domain.Organization),
+		BankAccounts:   make(map[string]domain.BankAccount),
+		Contracts:      make(map[string]domain.Contract),
+		Milestones:     make(map[string]domain.Milestone),
+		Proposals:      make(map[string]domain.Proposal),
+		Approvals:      make(map[string]domain.ProposalApproval),
+		Connections:    make(map[string]domain.Connection),
+		ConnRequests:   make(map[string]domain.ConnectionRequest),
+		Tickets:        make(map[string]domain.SupportTicket),
+		LedgerAccts:    make(map[string]domain.LedgerAccount),
+		Journals:       make([]domain.JournalEntry, 0),
+		Disputes:       make(map[string]domain.Dispute),
+		OTPs:           make(map[string]domain.EmailOTP),
+		Buyers:         make(map[string]domain.BuyerRecord),
+		Suppliers:      make(map[string]domain.SupplierRecord),
+		Settlements:    make(map[string]domain.SettlementItem),
+		PendingOrders:  make(map[string]int),
+		VerifiedEmails: make(map[string]time.Time),
 	}
 }
 

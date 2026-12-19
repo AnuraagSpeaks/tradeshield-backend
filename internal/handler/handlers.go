@@ -112,12 +112,18 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	}, "Login successful")
 }
 
+type RegisterReq struct {
+	domain.User
+	Password string `json:"password"`
+}
+
 func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
-	var req domain.User
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var reqBody RegisterReq
+	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
 		response.Error(w, http.StatusBadRequest, "Invalid user payload")
 		return
 	}
+	req := reqBody.User
 
 	cleanEmail := strings.ToLower(strings.TrimSpace(req.Email))
 	if cleanEmail == "" || req.BusinessName == "" {
@@ -130,8 +136,22 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	passToHash := strings.TrimSpace(reqBody.Password)
+	if len(passToHash) < 6 {
+		response.Error(w, http.StatusBadRequest, "A password of at least 6 characters is required")
+		return
+	}
+
 	h.store.Lock()
 	defer h.store.Unlock()
+
+	// Mandatory server-side email OTP verification check (prevents API bypass)
+	verifiedUntil, isEmailVerified := h.store.VerifiedEmails[cleanEmail]
+	if !isEmailVerified || time.Now().After(verifiedUntil) {
+		delete(h.store.VerifiedEmails, cleanEmail)
+		response.Error(w, http.StatusForbidden, "Email verification required. Please verify your email with the 6-digit OTP before registering.")
+		return
+	}
 
 	// Check for duplicate email
 	for _, u := range h.store.Users {
@@ -150,11 +170,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	if req.FullName == "" {
 		req.FullName = req.BusinessName
 	}
-	
-	passToHash := req.Password
-	if strings.TrimSpace(passToHash) == "" {
-		passToHash = "Shield@Pass2026"
-	}
+
 	hashedPass, err := crypto.HashPassword(passToHash)
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, "Failed to secure password credentials")
@@ -162,6 +178,9 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 	req.PasswordHash = hashedPass
 	req.Password = hashedPass
+
+	// Consume verification token so it cannot be reused
+	delete(h.store.VerifiedEmails, cleanEmail)
 
 	req.Verified = true
 	req.IsVerified = true
@@ -246,10 +265,20 @@ func (h *Handler) SendOTP(w http.ResponseWriter, r *http.Request) {
 		purpose = "register"
 	}
 
+	h.store.Lock()
+	if purpose == "register" {
+		for _, u := range h.store.Users {
+			if strings.ToLower(strings.TrimSpace(u.Email)) == cleanEmail {
+				h.store.Unlock()
+				response.Error(w, http.StatusConflict, "An account with this email address already exists. Please sign in.")
+				return
+			}
+		}
+	}
+
 	// Generate 6-digit cryptographically secure OTP
 	otpCode := crypto.GenerateSecureOTP()
 
-	h.store.Lock()
 	key := fmt.Sprintf("%s:%s", cleanEmail, purpose)
 	h.store.OTPs[key] = domain.EmailOTP{
 		Email:     cleanEmail,
@@ -320,6 +349,11 @@ func (h *Handler) VerifyOTP(w http.ResponseWriter, r *http.Request) {
 
 	// Remove verified OTP to prevent replay attack
 	delete(h.store.OTPs, key)
+
+	// Mark email as verified for registration (valid for 15 minutes, consumed upon Register)
+	if purpose == "register" {
+		h.store.VerifiedEmails[cleanEmail] = time.Now().Add(15 * time.Minute)
+	}
 
 	response.JSON(w, http.StatusOK, map[string]interface{}{
 		"verified": true,
