@@ -102,3 +102,63 @@ func VerifySignature(orderID, paymentID, signature string) (bool, error) {
 
 	return hmac.Equal([]byte(expectedSignature), []byte(signature)), nil
 }
+
+type PaymentItem struct {
+	ID        string            `json:"id"`
+	Entity    string            `json:"entity"`
+	Amount    int               `json:"amount"` // in paise
+	Currency  string            `json:"currency"`
+	Status    string            `json:"status"` // captured, authorized, failed, refunded
+	OrderID   string            `json:"order_id"`
+	Email     string            `json:"email"`
+	Contact   string            `json:"contact"`
+	Method    string            `json:"method"`
+	CreatedAt int64             `json:"created_at"`
+	Notes     map[string]string `json:"notes,omitempty"`
+}
+
+type PaymentsListResponse struct {
+	Entity string        `json:"entity"`
+	Count  int           `json:"count"`
+	Items  []PaymentItem `json:"items"`
+}
+
+// FetchPayments retrieves recent payments from Razorpay REST API for reconciliation.
+func FetchPayments(count int) ([]PaymentItem, error) {
+	keyID := os.Getenv("RAZORPAY_KEY_ID")
+	keySecret := os.Getenv("RAZORPAY_KEY_SECRET")
+	if keyID == "" || keySecret == "" {
+		return nil, fmt.Errorf("razorpay gateway credentials missing")
+	}
+	if count <= 0 || count > 100 {
+		count = 50
+	}
+
+	url := fmt.Sprintf("https://api.razorpay.com/v1/payments?count=%d", count)
+	httpReq, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.SetBasicAuth(keyID, keySecret)
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("razorpay fetch payments failed (status %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	var listResp PaymentsListResponse
+	if err := json.Unmarshal(respBody, &listResp); err != nil {
+		return nil, fmt.Errorf("failed to parse razorpay payments response: %w", err)
+	}
+	return listResp.Items, nil
+}

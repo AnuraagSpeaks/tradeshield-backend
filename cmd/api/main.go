@@ -49,6 +49,13 @@ func main() {
 		}
 	}
 
+	// 3. Reconcile captured Razorpay payments in background so plans & Today's Collection stay accurate
+	go func() {
+		if _, err := handler.SyncCapturedRazorpayPayments(repository.DB); err != nil {
+			log.Printf("ℹ️  Razorpay payment reconciliation skipped: %v", err)
+		}
+	}()
+
 	r := chi.NewRouter()
 
 	r.Use(chiMiddleware.RequestID)
@@ -162,6 +169,7 @@ func main() {
 				admin.Get("/admin/finance", h.GetAdminFinance)
 				admin.Post("/admin/kyc/{userId}/verify", h.VerifyAdminKYC)
 				admin.Post("/admin/settlements/{id}/payout", h.ProcessAdminSettlement)
+				admin.Post("/admin/sync-payments", h.SyncAdminPayments)
 
 				admin.Get("/ledger/accounts", h.ListLedgerAccounts)
 				admin.Get("/ledger/journals", h.ListLedgerJournals)

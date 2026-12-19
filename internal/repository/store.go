@@ -912,8 +912,16 @@ func (s *Store) updateLedgerAccountBalance(accNameOrID string, isDebit bool, amo
 }
 
 func (s *Store) RecordDoubleEntry(contractID, milestoneID, ref, desc string, debitAcc, creditAcc string, amount float64) error {
+	return s.RecordDoubleEntryAt(contractID, milestoneID, ref, desc, debitAcc, creditAcc, amount, time.Now())
+}
+
+func (s *Store) RecordDoubleEntryAt(contractID, milestoneID, ref, desc string, debitAcc, creditAcc string, amount float64, createdAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if createdAt.IsZero() {
+		createdAt = time.Now()
+	}
 
 	journalID := "jrn_" + uuid.New().String()[:8]
 	postings := []domain.LedgerTransaction{
@@ -924,7 +932,7 @@ func (s *Store) RecordDoubleEntry(contractID, milestoneID, ref, desc string, deb
 			AccountName:    debitAcc,
 			DebitAmount:    amount,
 			CreditAmount:   0,
-			CreatedAt:      time.Now(),
+			CreatedAt:      createdAt,
 		},
 		{
 			ID:             "tx_" + uuid.New().String()[:8],
@@ -933,7 +941,7 @@ func (s *Store) RecordDoubleEntry(contractID, milestoneID, ref, desc string, deb
 			AccountName:    creditAcc,
 			DebitAmount:    0,
 			CreditAmount:   amount,
-			CreatedAt:      time.Now(),
+			CreatedAt:      createdAt,
 		},
 	}
 
@@ -943,7 +951,7 @@ func (s *Store) RecordDoubleEntry(contractID, milestoneID, ref, desc string, deb
 		MilestoneID: milestoneID,
 		Reference:   ref,
 		Description: desc,
-		CreatedAt:   time.Now(),
+		CreatedAt:   createdAt,
 		Postings:    postings,
 	}
 

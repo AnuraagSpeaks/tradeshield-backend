@@ -3,6 +3,8 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"log"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -245,4 +247,126 @@ func (h *Handler) VerifyPayment(w http.ResponseWriter, r *http.Request) {
 		OrderID:   req.OrderID,
 		Message:   "Payment verified successfully",
 	}, "Payment confirmed")
+}
+
+func lastTenDigits(phone string) string {
+	var b strings.Builder
+	for _, r := range phone {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	if len(s) > 10 {
+		return s[len(s)-10:]
+	}
+	return s
+}
+
+func resolvePlanFromPaidINR(amountINR float64) (string, string) {
+	plans := []struct {
+		label  string
+		cycle  string
+		amount float64
+	}{
+		{"Growth Plan", "monthly", 707},      // 599 + 18% GST
+		{"Business Plan", "monthly", 1769},   // 1499 + 18% GST
+		{"Enterprise Plan", "monthly", 2949}, // 2499 + 18% GST
+		{"Growth Plan", "annual", 7068},      // 5990 + 18% GST
+		{"Business Plan", "annual", 17688},   // 14990 + 18% GST
+		{"Enterprise Plan", "annual", 29488}, // 24990 + 18% GST
+	}
+	for _, pl := range plans {
+		if math.Abs(amountINR-pl.amount) <= 5 {
+			return pl.label, pl.cycle
+		}
+	}
+	return "", ""
+}
+
+// SyncCapturedRazorpayPayments reconciles captured payments directly from Razorpay
+// so payments made before deploy or when the browser closed early are always reflected
+// in SupplierPlan, Today's Collection, Membership Revenue, and Ledger Journals.
+func SyncCapturedRazorpayPayments(store *repository.Store) (int, error) {
+	payments, err := razorpay.FetchPayments(50)
+	if err != nil {
+		return 0, err
+	}
+
+	synced := 0
+	for _, p := range payments {
+		if p.Status != "captured" || p.Amount <= 0 {
+			continue
+		}
+
+		amountINR := float64(p.Amount) / 100.0
+		paidAt := time.Unix(p.CreatedAt, 0)
+		planLabel, cycle := resolvePlanFromPaidINR(amountINR)
+		cleanEmail := strings.ToLower(strings.TrimSpace(p.Email))
+		cleanPhone := lastTenDigits(p.Contact)
+
+		store.Lock()
+		alreadyRecorded := false
+		for _, j := range store.Journals {
+			if j.Reference == "MEMBERSHIP_PAYMENT" &&
+				(strings.Contains(j.Description, p.ID) || (p.OrderID != "" && strings.Contains(j.Description, p.OrderID))) {
+				alreadyRecorded = true
+				break
+			}
+		}
+
+		if !alreadyRecorded && planLabel != "" {
+			expiry := paidAt.AddDate(0, 1, 0)
+			if cycle == "annual" {
+				expiry = paidAt.AddDate(1, 0, 0)
+			}
+			for id, sp := range store.Suppliers {
+				spEmail := strings.ToLower(strings.TrimSpace(sp.Email))
+				spPhone := lastTenDigits(sp.Mobile)
+				emailMatch := cleanEmail != "" && spEmail == cleanEmail
+				phoneMatch := cleanPhone != "" && spPhone != "" && spPhone == cleanPhone
+				if emailMatch || phoneMatch {
+					if sp.SupplierPlan == "" || sp.SupplierPlan == "Free / Unpaid" || sp.SupplierPlan == "Free" {
+						sp.SupplierPlan = planLabel
+						sp.PlanExpiry = expiry
+						sp.AccountStatus = "Active"
+						store.Suppliers[id] = sp
+						if repository.PG != nil {
+							_ = repository.PG.SaveSupplier(sp)
+						}
+					}
+					break
+				}
+			}
+		}
+		store.Unlock()
+
+		if !alreadyRecorded {
+			label := planLabel
+			if label == "" {
+				label = "Razorpay Payment"
+			}
+			desc := fmt.Sprintf("Synced Razorpay captured payment (%s) | Plan: %s | Order: %s | Payment: %s | Email: %s",
+				strings.ToUpper(cycle), label, p.OrderID, p.ID, cleanEmail)
+			_ = store.RecordDoubleEntryAt("", "", "MEMBERSHIP_PAYMENT", desc, "BANK_RAZORPAY_INFLOW", "PLATFORM_REVENUE", amountINR, paidAt)
+			synced++
+		}
+	}
+
+	if synced > 0 {
+		log.Printf("✅ Synced %d captured Razorpay payment(s) into Admin ledger & supplier plans", synced)
+	}
+	return synced, nil
+}
+
+// SyncAdminPayments handles POST /api/v1/admin/sync-payments
+func (h *Handler) SyncAdminPayments(w http.ResponseWriter, r *http.Request) {
+	synced, err := SyncCapturedRazorpayPayments(h.store)
+	if err != nil {
+		response.Error(w, http.StatusBadGateway, fmt.Sprintf("Failed to sync with Razorpay: %v", err))
+		return
+	}
+	response.JSON(w, http.StatusOK, map[string]interface{}{
+		"synced_count": synced,
+	}, fmt.Sprintf("Reconciled %d captured Razorpay payment(s)", synced))
 }
